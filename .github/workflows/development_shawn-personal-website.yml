@@ -10,42 +10,59 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python version
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Create virtual environment and install dependencies
+      - name: Create virtual environment and install hash-verified dependencies
         run: |
           python -m venv "$RUNNER_TEMP/venv"
           source "$RUNNER_TEMP/venv/bin/activate"
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install --require-hashes -r requirements.txt
 
-      - name: Verify app imports and serves index
+      - name: Verify app imports, serves index, and sets security headers
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
           source "$RUNNER_TEMP/venv/bin/activate"
-          python -c "import app; r = app.app.test_client().get('/'); assert r.status_code == 200, f'Unexpected status: {r.status_code}'"
+          python - <<'PY'
+          import app
+          r = app.app.test_client().get('/')
+          assert r.status_code == 200, f'Unexpected status: {r.status_code}'
+          for hdr in (
+              'Content-Security-Policy',
+              'Strict-Transport-Security',
+              'X-Content-Type-Options',
+              'X-Frame-Options',
+              'Referrer-Policy',
+              'Permissions-Policy',
+          ):
+              assert hdr in r.headers, f'Missing security header: {hdr}'
+          PY
 
-      - name: Upload artifact for deployment jobs
-        uses: actions/upload-artifact@v7
+      - name: Upload allowlisted runtime artifact for deployment
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: python-app
           path: |
-            .
-            !venv/
-            !finetune/
-            !README.md
+            app.py
+            requirements.txt
+            templates/
+            static/
             !**/__pycache__/
 
   deploy:
@@ -57,13 +74,13 @@ jobs:
 
     steps:
       - name: Download artifact from build job
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: python-app
           path: .
 
       - name: 'Deploy to Azure Web App'
-        uses: azure/webapps-deploy@v2
+        uses: azure/webapps-deploy@5cfb776471c748b351e1ebf5770e208a54ace016 # v2
         id: deploy-to-webapp
         with:
           app-name: 'shawn-personal-website'

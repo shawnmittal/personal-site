@@ -4,7 +4,7 @@ Source for **[shawnmittal.com](https://shawnmittal.com)** — an interactive ter
 
 ## Overview
 
-- **Zero-dependency frontend:** ~11 KB of standalone CSS (`static/css/styles.css`) and vanilla JS (`static/js/scripts.js`), styled after the Antigravity CLI (`agy`) TUI with dark/light themes, responsive desktop/mobile ASCII banners, `/` prompt focus, `Tab` autocomplete, and `↑`/`↓` command history.
+- **Zero-dependency frontend & self-hosted assets:** ~11 KB of standalone CSS (`static/css/styles.css`), self-hosted `JetBrains Mono` WOFF2 fonts (`static/fonts/`), and vanilla JS (`static/js/scripts.js`), styled after the Antigravity CLI (`agy`) TUI with dark/light themes, responsive desktop/mobile ASCII banners, `/` prompt focus, `Tab` autocomplete, and `↑`/`↓` command history.
 - **Immediate readability + live commands:** Renders `/about`, `/projects`, and `/experience` on initial page load so visitors don't need to type anything, while supporting interactive slash commands (`/ask`, `/model`, `/about`, `/projects`, `/experience`, `/education`, `/offline`, `/contact`, `/theme`, `/clear`, `/reset`).
 - **Client-side WebGPU inference:** Natural-language questions run inside a Web Worker (`static/js/llm-worker.js`) using `@huggingface/transformers` (`onnxruntime-web` WebGPU backend). No API keys or server-side inference are used, and nothing downloads until a visitor explicitly loads a model.
 
@@ -19,7 +19,7 @@ Visitors can pick or switch tiers via `/model`:
 
 Key worker details in [`static/js/llm-worker.js`](static/js/llm-worker.js):
 
-- **Immutable revisions:** Weight fetches are pinned to 40-character Hugging Face commit SHAs.
+- **Immutable revisions & runtime integrity:** Weight fetches are pinned to 40-character Hugging Face commit SHAs, executable JS runtimes (`static/vendor/`) are self-hosted under a strict `script-src 'self' 'wasm-unsafe-eval'` Content Security Policy, and the ONNX Runtime `.wasm` binary is verified via WebCrypto SHA-256 before execution.
 - **Hardware-aware precision:** Selects `q4f16` when the WebGPU adapter supports `shader-f16`, falling back to `q4` otherwise.
 - **Topic-recency grounding & closed-world guardrails:** Reorders matching biography fact cards closest to the active query to reduce small-model attention drop, and short-circuits unlisted private/confidential probes and prompt-injection patterns to `/contact`.
 

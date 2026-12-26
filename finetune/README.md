@@ -76,7 +76,7 @@ python3 finetune/build_dataset.py
 | `--preset` | Hugging Face Base Model | Approx. `q4f16` Download | Empirical WebGPU Notes |
 | --- | --- | ---: | --- |
 | `lfm2.5-350m` *(default)* | `LiquidAI/LFM2.5-350M` | ~255 MB | **Best universal WebGPU default.** Fastest latency (~2.7s even on older integrated Intel GPUs), zero FP16 overflow, matches live `MODELS.fast`. |
-| `gemma3-1b` | `google/gemma-3-1b-it` | ~763 MB | **Highest accuracy (95%+ strict / 100% semantic).** Matches live `MODELS.accurate` (requires accepting Google's HF license + `HF_TOKEN`; pass `--gradient-checkpointing` on 15 GB T4). |
+| `gemma3-1b` | `google/gemma-3-1b-it` | ~763 MB | **Highest accuracy (95%+ strict / 100% semantic).** Matches live `MODELS.accurate` (requires accepting Google's HF license + read-only `HF_READ_TOKEN`; pass `--gradient-checkpointing` on 15 GB T4). |
 | `smollm2-360m` | `HuggingFaceTB/SmolLM2-360M-Instruct` | ~273 MB | Clean Apache-2.0 Llama-style ONNX graph; ~2× slower than `LFM2.5-350M` on integrated GPUs. |
 | `lfm2-700m` | `LiquidAI/LFM2-700M` | ~496 MB | Mid-size LiquidAI hybrid model. |
 | `qwen3-0.6b` | `Qwen/Qwen3-0.6B` | ~570 MB | Strong desktop-GPU reasoning (pipeline patches `chat_template` to disable `<think>`), but can trigger WebGPU buffer loss on older laptop iGPUs. |
@@ -89,11 +89,11 @@ You can also pass any arbitrary causal LM via `--base-model <hf_id_or_local_path
 
 ### Option A: Google Colab (Recommended — Free T4 or L4 GPU)
 
-Open `finetune/colab_finetune.ipynb` directly in Google Colab, select a **T4** or **L4** GPU runtime, set `HF_TOKEN` in Colab Secrets (if pushing to Hub), and choose **Runtime -> Run all**.
+Open `finetune/colab_finetune.ipynb` directly in Google Colab and select a **T4** or **L4** GPU runtime. Run Cells 1–8 first with `PUSH_TO_HUB = False` (granting Notebook access only to an optional read-only `HF_READ_TOKEN` if training the gated `gemma3-1b` preset, while keeping `HF_PUBLISH_TOKEN` Notebook access disabled during training). After inspecting the ONNX Runtime verification output in Cell 8, enable Notebook access on your fine-grained write token `HF_PUBLISH_TOKEN`, set `PUSH_TO_HUB = True`, and run Cell 9 (`--publish-only`).
 
 ### Option B: Cloud / Local Linux GPU Workstation
 
-> **Scratch Disk Note:** Always point `TMPDIR` (or `--scratch-dir`) at a disk-backed directory rather than a small RAM-backed `/tmp` tmpfs during ONNX quantization.
+> **Scratch Disk & Credential Isolation Note:** Point `TMPDIR` (or `--scratch-dir`) at a disk-backed directory rather than a RAM-backed `/tmp` tmpfs. Training and ONNX export run without write credentials (`HF_TOKEN` / `HF_PUBLISH_TOKEN` are scrubbed during training); pass `HF_READ_TOKEN` only when downloading gated base models (`gemma3-1b`), and pass `HF_PUBLISH_TOKEN` only to the separate `--publish-only` upload step after verifying the exported ONNX artifacts.
 
 ```bash
 python3 -m venv ~/.venvs/shawn-finetune
@@ -104,13 +104,18 @@ pip install -r finetune/requirements-train.txt
 # 1. Regenerate & verify JSONL datasets
 python3 finetune/build_dataset.py
 
-# 2. Run Baseline Eval + LoRA SFT + LoRA DPO + Post-Eval + WebGPU q4f16 ONNX Export + Hub Push
+# 2. Run Baseline Eval + LoRA SFT + LoRA DPO + Post-Eval + WebGPU q4f16 ONNX Export (no write token in env)
 mkdir -p ~/.cache/finetune-scratch
 TMPDIR=~/.cache/finetune-scratch python3 finetune/train_and_export.py \
     --preset lfm2.5-350m \
     --run-dpo \
     --output-dir ~/.cache/finetune-outputs/lfm2.5-350m \
-    --scratch-dir ~/.cache/finetune-scratch \
+    --scratch-dir ~/.cache/finetune-scratch
+
+# 3. Publish allowlisted WebGPU ONNX artifacts in a separate process using HF_PUBLISH_TOKEN
+HF_PUBLISH_TOKEN="<fine-grained-write-token>" python3 finetune/train_and_export.py \
+    --publish-only \
+    --output-dir ~/.cache/finetune-outputs/lfm2.5-350m \
     --push-to-hub shawnmittal/shawn-web-lfm2.5-350m-q4f16-onnx
 ```
 

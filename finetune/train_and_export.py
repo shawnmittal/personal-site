@@ -33,6 +33,7 @@ Pipeline stages:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import inspect
 import json
 import os
@@ -51,6 +52,30 @@ MODEL_PRESETS: Dict[str, str] = {
     "lfm2-700m": "LiquidAI/LFM2-700M",
     "gemma3-1b": "google/gemma-3-1b-it",
 }
+
+MODEL_PRESET_REVISIONS: Dict[str, str] = {
+    "qwen3-0.6b": "c1899de289a04d12100db370d81485cdf75e47ca",
+    "smollm2-360m": "a10cc1512eabd3dde888204e902eca88bddb4951",
+    "lfm2.5-350m": "9921cd4d82c0e3986887aa4b376f9446729ef8a3",
+    "lfm2-700m": "86f49fc9a3800c3a325b7320bde179c318062583",
+    "gemma3-1b": "dcc83ea841ab6100d6b47a070329e1ba4cf78752",
+}
+
+HUB_UPLOAD_ALLOW_PATTERNS: List[str] = [
+    "README.md",
+    "config.json",
+    "generation_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "merges.txt",
+    "vocab.json",
+    "tokenizer.model",
+    "chat_template.jinja",
+    "onnx/model_q4f16.onnx",
+    "onnx/model_q4f16.onnx_data",
+]
 
 ABSTENTION_PHRASES: Tuple[str, ...] = (
     "don't know",
@@ -709,7 +734,13 @@ def export_to_webgpu_q4f16_onnx(
             shutil.rmtree(d)
         d.mkdir(parents=True, exist_ok=True)
 
-    env = os.environ.copy()
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("HF_TOKEN", "HF_PUBLISH_TOKEN", "HUGGING_FACE_HUB_TOKEN")
+    }
+    env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+    env["HF_TOKEN_PATH"] = str(scratch_dir / ".disabled_hf_token")
     env["TMPDIR"] = str(scratch_dir)
 
     # Step 1: optimum-cli export onnx --task text-generation-with-past
@@ -931,7 +962,7 @@ def verify_onnx_generation(
 
     onnx_path = webgpu_dir / "onnx" / "model_q4f16.onnx"
     cfg = json.loads((webgpu_dir / "config.json").read_text(encoding="utf-8"))
-    tok = AutoTokenizer.from_pretrained(str(webgpu_dir), trust_remote_code=True)
+    tok = AutoTokenizer.from_pretrained(str(webgpu_dir), trust_remote_code=False)
     facts = json.loads(facts_path.read_text(encoding="utf-8"))
 
     messages = [
@@ -1077,6 +1108,73 @@ const generator = await pipeline('text-generation', '{repo_id}', {{
     (webgpu_dir / "README.md").write_text(card, encoding="utf-8")
 
 
+VERIFICATION_MANIFEST_NAME = "onnx_verification_manifest.json"
+
+
+def _sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compute_allowlisted_bundle_hashes(webgpu_dir: pathlib.Path) -> Dict[str, str]:
+    """Hash every allowlisted upload artifact in ``webgpu_dir`` and ensure required files exist."""
+    root = webgpu_dir.resolve()
+    hashes: Dict[str, str] = {}
+    for rel_pattern in HUB_UPLOAD_ALLOW_PATTERNS:
+        candidate = webgpu_dir / rel_pattern
+        if not candidate.exists() and not candidate.is_symlink():
+            continue
+        resolved = candidate.resolve()
+        if candidate.is_symlink() or not candidate.is_file() or (root not in resolved.parents):
+            raise ValueError(f"Refusing non-regular or escaping artifact in bundle: {rel_pattern}")
+        hashes[rel_pattern] = _sha256_file(resolved)
+
+    for required in ("config.json", "onnx/model_q4f16.onnx", "onnx/model_q4f16.onnx_data"):
+        if required not in hashes:
+            raise FileNotFoundError(f"Exported WebGPU bundle is missing required artifact: {webgpu_dir / required}")
+    return hashes
+
+
+def write_verification_manifest(
+    output_dir: pathlib.Path,
+    webgpu_dir: pathlib.Path,
+    smoke_output: str,
+) -> pathlib.Path:
+    """Record SHA-256 digests of all verified WebGPU ONNX bundle artifacts."""
+    manifest = {
+        "verified": True,
+        "smoke_output_sha256": hashlib.sha256(smoke_output.encode("utf-8")).hexdigest(),
+        "files": compute_allowlisted_bundle_hashes(webgpu_dir),
+    }
+    manifest_path = output_dir / VERIFICATION_MANIFEST_NAME
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return manifest_path
+
+
+def verify_publication_manifest(output_dir: pathlib.Path, webgpu_dir: pathlib.Path) -> Dict[str, str]:
+    """Ensure every allowlisted file in ``webgpu_dir`` matches a verified ONNX smoke-test manifest."""
+    manifest_path = output_dir / VERIFICATION_MANIFEST_NAME
+    if not manifest_path.is_file():
+        raise RuntimeError(
+            f"Missing verification manifest at {manifest_path}. Run ONNX export without --skip-onnx-verify before publishing."
+        )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("verified") is not True or not isinstance(manifest.get("files"), dict):
+        raise RuntimeError(f"Invalid verification manifest at {manifest_path}.")
+
+    expected: Dict[str, str] = manifest["files"]
+    actual = compute_allowlisted_bundle_hashes(webgpu_dir)
+    if actual != expected:
+        raise RuntimeError(
+            "Exported WebGPU bundle files do not match the verified SHA-256 manifest "
+            "(files were modified, added, or truncated after ONNX verification)."
+        )
+    return actual
+
+
 def push_webgpu_repo_to_hub(
     webgpu_dir: pathlib.Path,
     repo_id: str,
@@ -1084,15 +1182,20 @@ def push_webgpu_repo_to_hub(
     private: bool = False,
     hf_token: Optional[str] = None,
 ) -> str:
-    """Upload ``webgpu_dir`` to Hugging Face Hub and return the exact commit SHA."""
+    """Verify hash-bound manifest and upload allowlisted ``webgpu_dir`` artifacts to Hugging Face Hub."""
     from huggingface_hub import HfApi
 
-    api = HfApi(token=hf_token or os.environ.get("HF_TOKEN"))
+    verify_publication_manifest(webgpu_dir.parent, webgpu_dir)
+    publish_token = hf_token or os.environ.get("HF_PUBLISH_TOKEN")
+    if not publish_token:
+        raise ValueError("Missing HF_PUBLISH_TOKEN environment variable for Hub publication.")
+    api = HfApi(token=publish_token)
     api.create_repo(repo_id=repo_id, repo_type="model", private=private, exist_ok=True)
     commit_info = api.upload_folder(
         repo_id=repo_id,
         repo_type="model",
         folder_path=str(webgpu_dir),
+        allow_patterns=HUB_UPLOAD_ALLOW_PATTERNS,
         commit_message="Upload fine-tuned Transformers.js v4 WebGPU ONNX (q4f16) model",
     )
     oid = getattr(commit_info, "oid", None)
@@ -1144,6 +1247,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=str,
         default=None,
         help="Arbitrary Hugging Face model ID or local path (overrides --preset).",
+    )
+    parser.add_argument(
+        "--base-revision",
+        type=str,
+        default=None,
+        help="Immutable 40-char Hugging Face commit SHA for the base model (defaults to pinned SHA for --preset).",
     )
     parser.add_argument(
         "--data-dir",
@@ -1206,26 +1315,83 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
     # Stage 5 Hub upload options
     parser.add_argument(
+        "--publish-only",
+        action="store_true",
+        help="Run Stage 5 Hub publication ONLY on an already-exported <output-dir>/webgpu_onnx directory (isolates HF_PUBLISH_TOKEN from training).",
+    )
+    parser.add_argument(
         "--push-to-hub",
         type=str,
         default=None,
         metavar="HF_REPO_ID",
-        help="Optional Hugging Face Hub repo ID (e.g. 'shawnmittal/shawn-web-qwen3-0.6b-onnx').",
+        help="Hugging Face Hub repo ID to publish (must be paired with --publish-only and HF_PUBLISH_TOKEN env var).",
     )
     parser.add_argument("--private-hub", action="store_true", help="Create private HF Hub repo (note: public needed for browser fetches).")
-    parser.add_argument("--hf-token", type=str, default=None, help="Optional HF token (defaults to HF_TOKEN env var / cached login).")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     return parser.parse_args(argv)
+
+
+COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
 
+    if args.publish_only:
+        if not args.push_to_hub:
+            raise ValueError("--publish-only requires --push-to-hub <hf_repo_id>.")
+        webgpu_dir = args.output_dir / "webgpu_onnx"
+        verify_publication_manifest(args.output_dir, webgpu_dir)
+        log_banner(f"STAGE 5 (ISOLATED PROCESS): PUSHING WEBGPU REPO TO HUGGING FACE HUB ({args.push_to_hub})")
+        commit_sha = push_webgpu_repo_to_hub(
+            webgpu_dir,
+            args.push_to_hub,
+            private=args.private_hub,
+        )
+        print(f"Uploaded successfully! Commit SHA: {commit_sha}", flush=True)
+        print_worker_snippet(args.push_to_hub, commit_sha)
+        return 0
+
+    if args.push_to_hub:
+        raise ValueError(
+            "For credential isolation, run training/export without write tokens first, then publish in a separate "
+            "process using `HF_PUBLISH_TOKEN=... python3 finetune/train_and_export.py --publish-only --output-dir ... --push-to-hub ...`."
+        )
+
+    # Check for cached on-disk HF token files before loading any model/remote code
+    prior_token_path = os.environ.get("HF_TOKEN_PATH")
+    cached_token_candidates = [
+        pathlib.Path(os.environ.get("HF_HOME", pathlib.Path.home() / ".cache" / "huggingface")) / "token",
+        pathlib.Path.home() / ".cache" / "huggingface" / "token",
+        pathlib.Path.home() / ".huggingface" / "token",
+    ]
+    if prior_token_path:
+        cached_token_candidates.append(pathlib.Path(prior_token_path))
+    existing_cached_tokens = [p for p in cached_token_candidates if p.exists()]
+
+    # Scrub any write/default HF tokens and redirect implicit token path during training/export
+    for secret_var in ("HF_PUBLISH_TOKEN", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        os.environ.pop(secret_var, None)
+    os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+
     base_model_id = args.base_model or MODEL_PRESETS[args.preset]
-    trust_remote_code = bool(args.trust_remote_code or "liquidai/" in base_model_id.lower())
+    base_revision = args.base_revision or (None if args.base_model else MODEL_PRESET_REVISIONS.get(args.preset))
+    trust_remote_code = bool(args.trust_remote_code)
+    is_local_model = pathlib.Path(base_model_id).exists()
+    if trust_remote_code:
+        if existing_cached_tokens:
+            raise RuntimeError(
+                f"Refusing to run --trust-remote-code while cached Hugging Face token files exist on disk "
+                f"({existing_cached_tokens[0]}). Run in an isolated training environment without cached credentials."
+            )
+        if not is_local_model and (not base_revision or not COMMIT_SHA_RE.fullmatch(base_revision)):
+            raise ValueError(
+                "--trust-remote-code requires --base-revision pinned to a full 40-character lowercase hexadecimal commit SHA."
+            )
 
     args.scratch_dir.mkdir(parents=True, exist_ok=True)
     os.environ["TMPDIR"] = str(args.scratch_dir)
+    os.environ["HF_TOKEN_PATH"] = str(args.scratch_dir / ".disabled_hf_token")
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     # Ensure dataset files exist
@@ -1245,8 +1411,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     set_seed(args.seed)
     torch_dtype, use_bf16, use_fp16 = detect_precision(base_model_id)
 
-    log_banner(f"LOADING BASE MODEL: {base_model_id} (dtype={torch_dtype})")
-    tokenizer = AutoTokenizer.from_pretrained(base_model_id, trust_remote_code=trust_remote_code)
+    read_token = os.environ.get("HF_READ_TOKEN")
+    log_banner(f"LOADING BASE MODEL: {base_model_id} @ {base_revision or 'local/default'} (dtype={torch_dtype})")
+    tokenizer = AutoTokenizer.from_pretrained(
+        base_model_id,
+        revision=base_revision,
+        token=read_token,
+        trust_remote_code=trust_remote_code,
+    )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
@@ -1258,6 +1430,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     model_load_kwargs: Dict[str, Any] = {
         "torch_dtype": torch_dtype,
+        "revision": base_revision,
+        "token": read_token,
+        "use_safetensors": True,
         "trust_remote_code": trust_remote_code,
     }
     if torch.cuda.is_available():
@@ -1359,14 +1534,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             block_size=args.quant_block_size,
             trust_remote_code=trust_remote_code,
         )
-        if not args.skip_onnx_verify:
-            verify_onnx_generation(
-                webgpu_dir,
-                args.facts,
-                qwen3_mode=qwen3_mode,
-            )
-
-        repo_label = args.push_to_hub or f"shawnmittal/{args.preset}-shawn-web-q4f16-onnx"
+        repo_label = f"shawnmittal/{args.preset}-shawn-web-q4f16-onnx"
         write_model_card(
             webgpu_dir,
             repo_id=repo_label,
@@ -1377,19 +1545,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             onnx_stats=onnx_stats,
         )
 
-    # Stage 5: Optional Push to Hugging Face Hub
-    if args.push_to_hub:
-        if args.skip_onnx_export:
-            raise ValueError("Cannot --push-to-hub when --skip-onnx-export is set.")
-        log_banner(f"STAGE 5: PUSHING WEBGPU REPO TO HUGGING FACE HUB ({args.push_to_hub})")
-        commit_sha = push_webgpu_repo_to_hub(
-            webgpu_dir,
-            args.push_to_hub,
-            private=args.private_hub,
-            hf_token=args.hf_token,
-        )
-        print(f"Uploaded successfully! Commit SHA: {commit_sha}", flush=True)
-        print_worker_snippet(args.push_to_hub, commit_sha)
+        manifest_file = args.output_dir / VERIFICATION_MANIFEST_NAME
+        if manifest_file.exists():
+            manifest_file.unlink()
+        if not args.skip_onnx_verify:
+            smoke_output = verify_onnx_generation(
+                webgpu_dir,
+                args.facts,
+                qwen3_mode=qwen3_mode,
+            )
+            manifest_path = write_verification_manifest(args.output_dir, webgpu_dir, smoke_output)
+            print(f"Wrote hash-bound ONNX verification manifest -> {manifest_path}", flush=True)
 
     return 0
 
