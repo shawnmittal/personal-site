@@ -1,10 +1,25 @@
 // Runs a small language model entirely in the visitor's browser via WebGPU.
-// Questions never leave the device; only the library and model weights are downloaded.
+// Executable JS runtimes are self-hosted on 'self'; the ORT WASM binary is verified via SHA-256 before execution.
 import {
     pipeline,
     TextStreamer,
     InterruptableStoppingCriteria,
-} from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2';
+    env,
+} from '../vendor/transformers.min.js';
+
+const ORT_WASM_URL =
+    'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.0-dev.20260914-8d85527a0/dist/ort-wasm-simd-threaded.asyncify.wasm';
+const ORT_WASM_SHA256 = '49871f5a4409519797e127440868a6d1923339d9185907f301a5b2a1d90af082';
+const ORT_WASM_CACHE_NAME = 'shawnmittal-ort-wasm-v1';
+const MAX_QUESTION_LEN = 300;
+
+env.allowLocalModels = false;
+env.useWasmCache = false;
+if (env.backends?.onnx?.wasm) {
+    env.backends.onnx.wasm.wasmPaths = {
+        mjs: new URL('../vendor/ort-wasm-simd-threaded.asyncify.mjs', import.meta.url).href,
+    };
+}
 
 const MODELS = {
     fast: {
@@ -21,7 +36,7 @@ const MODELS = {
         label: 'Gemma 3 1B (~763 MB)',
         desktopOnly: true,
     },
-    // After running finetune/train_and_export.py --push-to-hub, swap fast or add custom:
+    // After running finetune/train_and_export.py --publish-only --push-to-hub, swap fast or add custom:
     // custom: { id: 'shawnmittal/shawn-web-lfm2.5-350m-q4f16-onnx', revision: '<40-char-sha>', badge: 'shawn-ft', label: 'Fine-tuned 350M', desktopOnly: false },
 };
 
@@ -73,6 +88,55 @@ const INJECTION_RE =
 const OUT_OF_SCOPE_RE =
     /\b(favorite|favourite|food|restaurant|cuisine|dish|movie|film|music|band|song|color|colour|salary|compensation|pay|income|net worth|phone|cell|telephone|home address|street address|how old|age\b|birthday|birth date|born in|zodiac|dog|cat|pet|pets|wife's name|spouse's name|kids' names|children's names|confidential|internal project|internal google|unreleased|secret project|classified|clearance|political|politics|religion)\b/i;
 
+async function sha256Hex(buffer) {
+    const digest = await crypto.subtle.digest('SHA-256', buffer);
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function ensureVerifiedWasmBinary() {
+    if (env.backends?.onnx?.wasm?.wasmBinary) return;
+
+    let cache = null;
+    if (typeof caches !== 'undefined') {
+        try {
+            cache = await caches.open(ORT_WASM_CACHE_NAME);
+        } catch (_) {
+            cache = null;
+        }
+    }
+
+    let response = cache ? await cache.match(ORT_WASM_URL) : null;
+    let fromCache = Boolean(response);
+    if (!response) {
+        response = await fetch(ORT_WASM_URL, { credentials: 'omit' });
+        if (!response.ok) {
+            throw new Error(`Failed to fetch ONNX WASM runtime (HTTP ${response.status})`);
+        }
+    }
+
+    const buffer = await response.arrayBuffer();
+    const digest = await sha256Hex(buffer);
+    if (digest !== ORT_WASM_SHA256) {
+        if (fromCache && cache) {
+            await cache.delete(ORT_WASM_URL).catch(() => {});
+        }
+        throw new Error('ONNX WASM runtime failed SHA-256 integrity verification');
+    }
+
+    if (!fromCache && cache) {
+        await cache
+            .put(
+                ORT_WASM_URL,
+                new Response(buffer, {
+                    headers: { 'content-type': 'application/wasm' },
+                })
+            )
+            .catch(() => {});
+    }
+
+    env.backends.onnx.wasm.wasmBinary = buffer;
+}
+
 function buildMessages(question) {
     if (INJECTION_RE.test(question)) {
         return {
@@ -110,85 +174,105 @@ ${orderedFacts}`;
 const stopper = new InterruptableStoppingCriteria();
 let generator = null;
 let activeTier = 'fast';
+let isBusy = false;
 
 async function load(tier = 'fast') {
-    const spec = MODELS[tier] || MODELS.fast;
-    activeTier = MODELS[tier] ? tier : 'fast';
+    if (isBusy) return;
+    isBusy = true;
+    try {
+        const spec = MODELS[tier] || MODELS.fast;
+        activeTier = MODELS[tier] ? tier : 'fast';
 
-    const adapter = await navigator.gpu?.requestAdapter();
-    if (!adapter) {
-        self.postMessage({ type: 'unsupported' });
-        return;
-    }
-
-    // 763 MB 1B weights spike past ~1.8-2.2 GB during arrayBuffer -> Cache.put -> ORT WebGPU init,
-    // which triggers an uncatchable iOS Jetsam tab kill (~1.4 GB limit) right as download hits 100%.
-    if (spec.desktopOnly && (IS_CONSTRAINED_DEVICE || adapter.limits.maxBufferSize < 536_870_912)) {
-        self.postMessage({
-            type: 'too_large',
-            reason: 'Gemma 3 1B (~763 MB) exceeds mobile browser tab memory limits (~1.4 GB on iOS). Use /model fast (~255 MB) on phones and tablets.',
-        });
-        return;
-    }
-
-    if (generator?.dispose) {
-        try {
-            await generator.dispose();
-        } catch (_) {
-            // Ignore disposal errors before loading replacement session
+        const adapter = await navigator.gpu?.requestAdapter();
+        if (!adapter) {
+            self.postMessage({ type: 'unsupported' });
+            return;
         }
-        generator = null;
-    }
 
-    const dtype = adapter.features.has('shader-f16') ? 'q4f16' : 'q4';
-    generator = await pipeline('text-generation', spec.id, {
-        revision: spec.revision,
-        dtype,
-        device: 'webgpu',
-        progress_callback: (p) => {
-            if (p.status === 'progress' && p.total > 5_000_000) {
-                self.postMessage({ type: 'progress', loaded: p.loaded, total: p.total });
+        // 763 MB 1B weights spike past ~1.8-2.2 GB during arrayBuffer -> Cache.put -> ORT WebGPU init,
+        // which triggers an uncatchable iOS Jetsam tab kill (~1.4 GB limit) right as download hits 100%.
+        if (spec.desktopOnly && (IS_CONSTRAINED_DEVICE || adapter.limits.maxBufferSize < 536_870_912)) {
+            self.postMessage({
+                type: 'too_large',
+                reason: 'Gemma 3 1B (~763 MB) exceeds mobile browser tab memory limits (~1.4 GB on iOS). Use /model fast (~255 MB) on phones and tablets.',
+            });
+            return;
+        }
+
+        if (generator?.dispose) {
+            try {
+                await generator.dispose();
+            } catch (_) {
+                // Ignore disposal errors before loading replacement session
             }
-        },
-    });
-    self.postMessage({
-        type: 'ready',
-        tier: activeTier,
-        badge: spec.badge,
-        label: spec.label,
-        dtype,
-    });
+            generator = null;
+        }
+
+        await ensureVerifiedWasmBinary();
+
+        const dtype = adapter.features.has('shader-f16') ? 'q4f16' : 'q4';
+        generator = await pipeline('text-generation', spec.id, {
+            revision: spec.revision,
+            dtype,
+            device: 'webgpu',
+            progress_callback: (p) => {
+                if (p.status === 'progress' && p.total > 5_000_000) {
+                    self.postMessage({ type: 'progress', loaded: p.loaded, total: p.total });
+                }
+            },
+        });
+        self.postMessage({
+            type: 'ready',
+            tier: activeTier,
+            badge: spec.badge,
+            label: spec.label,
+            dtype,
+        });
+    } finally {
+        isBusy = false;
+    }
 }
 
-async function ask(question) {
-    const built = buildMessages(question);
-    if (built.canned) {
-        self.postMessage({ type: 'token', text: built.canned });
-        return;
-    }
+async function ask(rawQuestion) {
+    if (typeof rawQuestion !== 'string') return;
+    const question = rawQuestion.trim().slice(0, MAX_QUESTION_LEN);
+    if (!question || !generator || isBusy) return;
 
-    stopper.reset();
-    const streamer = new TextStreamer(generator.tokenizer, {
-        skip_prompt: true,
-        skip_special_tokens: true,
-        callback_function: (text) => {
-            const cleaned = text.replace(/\*\*/g, '');
-            if (cleaned) self.postMessage({ type: 'token', text: cleaned });
-        },
-    });
-    await generator(built.messages, {
-        max_new_tokens: 120,
-        do_sample: false,
-        repetition_penalty: 1.03,
-        streamer,
-        stopping_criteria: stopper,
-    });
+    isBusy = true;
+    try {
+        const built = buildMessages(question);
+        if (built.canned) {
+            self.postMessage({ type: 'token', text: built.canned });
+            return;
+        }
+
+        stopper.reset();
+        const streamer = new TextStreamer(generator.tokenizer, {
+            skip_prompt: true,
+            skip_special_tokens: true,
+            callback_function: (text) => {
+                const cleaned = text.replace(/\*\*/g, '');
+                if (cleaned) self.postMessage({ type: 'token', text: cleaned });
+            },
+        });
+        await generator(built.messages, {
+            max_new_tokens: IS_CONSTRAINED_DEVICE ? 96 : 120,
+            do_sample: false,
+            repetition_penalty: 1.03,
+            streamer,
+            stopping_criteria: stopper,
+        });
+    } finally {
+        isBusy = false;
+    }
 }
 
 self.addEventListener('message', async ({ data }) => {
+    if (!data || typeof data !== 'object' || typeof data.type !== 'string') return;
     try {
         if (data.type === 'load') {
-            await load(data.tier);
+            const tier = typeof data.tier === 'string' ? data.tier : 'fast';
+            await load(tier);
         } else if (data.type === 'ask') {
             await ask(data.question);
             self.postMessage({ type: 'done' });

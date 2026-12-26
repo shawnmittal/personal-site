@@ -9,7 +9,13 @@
 
     if (!transcript || !input || !acMenu) return;
 
-    const initialHTML = transcript.innerHTML;
+    const MAX_INPUT_LEN = 300;
+    const MAX_HISTORY = 50;
+    const MAX_TURNS = 60;
+    const LOAD_TIMEOUT_MS = 180_000;
+    const GEN_TIMEOUT_MS = 90_000;
+
+    const initialNodes = Array.from(transcript.childNodes).map((n) => n.cloneNode(true));
     const history = [];
     let historyIndex = -1;
     let acIndex = -1;
@@ -38,11 +44,12 @@
     }
 
     function escapeHtml(str) {
-        return str
+        return String(str)
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;');
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
     }
 
     const ua = navigator.userAgent || '';
@@ -131,34 +138,58 @@
             run: () => {
                 const next = root.classList.contains('light') ? 'dark' : 'light';
                 const applied = setTheme(next);
-                return `<p>Switched theme to <strong>${applied}</strong>.</p>`;
+                return `<p>Switched theme to <strong>${escapeHtml(applied)}</strong>.</p>`;
             },
         },
         '/clear': {
             desc: 'Clear transcript output',
             run: () => {
-                transcript.innerHTML = '';
+                transcript.replaceChildren();
                 return null;
             },
         },
         '/reset': {
             desc: 'Restore default session view',
             run: () => {
-                transcript.innerHTML = initialHTML;
+                transcript.replaceChildren(...initialNodes.map((n) => n.cloneNode(true)));
                 return null;
             },
         },
     };
 
-    function appendTurn(cmd, bodyHtml) {
+    // Builds the turn header strictly with DOM nodes + textContent so user command text never enters an HTML parser.
+    function appendTurn(cmd, trustedStaticHtml = '') {
+        while (transcript.children.length >= MAX_TURNS) {
+            transcript.firstElementChild.remove();
+        }
+
         const section = document.createElement('section');
         section.className = 'turn';
-        section.innerHTML =
-            `<div class="turn-cmd"><span class="prompt-glyph" aria-hidden="true">›</span><span class="cmd-text">${escapeHtml(cmd)}</span></div>` +
-            `<div class="turn-out">${bodyHtml}</div>`;
+
+        const cmdRow = document.createElement('div');
+        cmdRow.className = 'turn-cmd';
+
+        const glyph = document.createElement('span');
+        glyph.className = 'prompt-glyph';
+        glyph.setAttribute('aria-hidden', 'true');
+        glyph.textContent = '›';
+
+        const cmdText = document.createElement('span');
+        cmdText.className = 'cmd-text';
+        cmdText.textContent = cmd;
+
+        cmdRow.append(glyph, cmdText);
+
+        const out = document.createElement('div');
+        out.className = 'turn-out';
+        if (trustedStaticHtml) {
+            out.innerHTML = trustedStaticHtml;
+        }
+
+        section.append(cmdRow, out);
         transcript.appendChild(section);
         section.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-        return section.querySelector('.turn-out');
+        return out;
     }
 
     // --- In-browser WebGPU AI (static/js/llm-worker.js) ---
@@ -174,7 +205,20 @@
         status: null,
         pending: null,
         text: '',
+        watchdog: null,
     };
+
+    function clearWatchdog() {
+        if (ai.watchdog) {
+            clearTimeout(ai.watchdog);
+            ai.watchdog = null;
+        }
+    }
+
+    function armWatchdog(ms, reason) {
+        clearWatchdog();
+        ai.watchdog = setTimeout(() => failModel(reason), ms);
+    }
 
     function updateStatusBadge(badgeText) {
         if (!statusBadge) return;
@@ -184,12 +228,19 @@
     function ask(question) {
         const label = question || '/ask';
         if (ai.state === 'ready') {
-            if (question) sendQuestion(question, appendTurn(label, ''));
-            else
-                appendTurn(
-                    label,
-                    `<p>Active model: <strong>${escapeHtml(ai.label)}</strong>. Type a question and press Enter (or use <strong>/model</strong> to switch).</p>`
-                );
+            if (question) sendQuestion(question, appendTurn(label));
+            else {
+                const out = appendTurn(label);
+                const p = document.createElement('p');
+                p.append('Active model: ');
+                const strong = document.createElement('strong');
+                strong.textContent = ai.label || 'ready';
+                p.append(strong, '. Type a question and press Enter (or use ');
+                const cmdStrong = document.createElement('strong');
+                cmdStrong.textContent = '/model';
+                p.append(cmdStrong, ' to switch).');
+                out.appendChild(p);
+            }
         } else if (ai.state === 'busy') {
             appendTurn(label, '<p>Still answering the last question. Press <strong>Esc</strong> to stop it.</p>');
         } else if (ai.state === 'loading') {
@@ -237,11 +288,13 @@
         const mobileNote = isConstrainedDevice
             ? ' (Gemma 3 1B is desktop-only due to mobile browser memory limits.)'
             : '';
-        const out = appendTurn(
-            label,
-            `<p>${AI_DISCLAIMER} Cached in your browser after the first download.${mobileNote}</p><p class="ai-status"></p>`
-        );
-        const status = out.querySelector('.ai-status');
+        const out = appendTurn(label);
+        const descP = document.createElement('p');
+        descP.textContent = `${AI_DISCLAIMER} Cached in your browser after the first download.${mobileNote}`;
+        const status = document.createElement('p');
+        status.className = 'ai-status';
+        out.append(descP, status);
+
         renderChoiceButtons(status, (tierKey) => {
             if (ai.state !== 'idle') {
                 status.textContent = 'A model is already loading or loaded.';
@@ -269,9 +322,16 @@
             return;
         }
         if (ai.state === 'ready' && ai.tier === tierKey) {
-            appendTurn(cmdLabel, `<p>Already running <strong>${escapeHtml(ai.label)}</strong>.</p>`);
+            const out = appendTurn(cmdLabel);
+            const p = document.createElement('p');
+            p.append('Already running ');
+            const strong = document.createElement('strong');
+            strong.textContent = ai.label || tierKey;
+            p.append(strong, '.');
+            out.appendChild(p);
             return;
         }
+        clearWatchdog();
         if (ai.worker) {
             ai.worker.terminate();
             ai.worker = null;
@@ -280,23 +340,36 @@
         ai.state = 'idle';
         updateStatusBadge(null);
 
-        const out = appendTurn(cmdLabel, `<p>${AI_DISCLAIMER}</p><p class="ai-status"></p>`);
-        const status = out.querySelector('.ai-status');
+        const out = appendTurn(cmdLabel);
+        const descP = document.createElement('p');
+        descP.textContent = AI_DISCLAIMER;
+        const status = document.createElement('p');
+        status.className = 'ai-status';
+        out.append(descP, status);
         loadModel(status, tierKey);
     }
 
     function showModelPicker(cmdLabel) {
-        const currentLine =
-            ai.state === 'ready'
-                ? `Active model: <strong>${escapeHtml(ai.label)}</strong>.`
-                : 'No model loaded yet (nothing downloads until you pick one).';
-        const out = appendTurn(cmdLabel, `<p>${currentLine} ${AI_DISCLAIMER}</p><p class="ai-status"></p>`);
-        const status = out.querySelector('.ai-status');
+        const out = appendTurn(cmdLabel);
+        const descP = document.createElement('p');
+        if (ai.state === 'ready') {
+            descP.append('Active model: ');
+            const strong = document.createElement('strong');
+            strong.textContent = ai.label || ai.tier;
+            descP.append(strong, `. ${AI_DISCLAIMER}`);
+        } else {
+            descP.textContent = `No model loaded yet (nothing downloads until you pick one). ${AI_DISCLAIMER}`;
+        }
+        const status = document.createElement('p');
+        status.className = 'ai-status';
+        out.append(descP, status);
+
         renderChoiceButtons(status, (tierKey) => {
             if (ai.state === 'ready' && ai.tier === tierKey) {
                 status.textContent = `Already running ${ai.label}.`;
                 return;
             }
+            clearWatchdog();
             if (ai.worker) {
                 ai.worker.terminate();
                 ai.worker = null;
@@ -318,6 +391,7 @@
             // Ignore storage errors
         }
         status.textContent = `Starting ${MODEL_TIERS[tierKey].short}…`;
+        armWatchdog(LOAD_TIMEOUT_MS, 'Model initialization timed out.');
         ai.worker = new Worker(workerUrl, { type: 'module' });
         ai.worker.addEventListener('message', ({ data }) => onWorkerMessage(data));
         ai.worker.addEventListener('error', () => failModel());
@@ -333,31 +407,42 @@
     }
 
     function onWorkerMessage(msg) {
+        if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
         if (msg.type === 'progress') {
-            const pct = Math.min(100, Math.floor((msg.loaded / msg.total) * 100));
+            armWatchdog(LOAD_TIMEOUT_MS, 'Model download timed out.');
+            const loaded = Number(msg.loaded) || 0;
+            const total = Math.max(1, Number(msg.total) || 1);
+            const pct = Math.min(100, Math.floor((loaded / total) * 100));
             const filled = Math.floor(pct / 5);
             ai.status.textContent =
                 pct < 100 ? `[${'█'.repeat(filled)}${'░'.repeat(20 - filled)}] ${pct}%` : 'Compiling WebGPU shaders…';
         } else if (msg.type === 'ready') {
+            clearWatchdog();
             clearLoadingBreadcrumb();
             ai.state = 'ready';
-            ai.tier = msg.tier;
-            ai.label = msg.label;
-            updateStatusBadge(msg.badge);
-            ai.status.textContent = `${msg.label} ready (${msg.dtype} on WebGPU).`;
+            ai.tier = typeof msg.tier === 'string' ? msg.tier : ai.tier;
+            ai.label = typeof msg.label === 'string' ? msg.label : MODEL_TIERS[ai.tier]?.short || 'Model';
+            updateStatusBadge(typeof msg.badge === 'string' ? msg.badge : null);
+            const dtype = typeof msg.dtype === 'string' ? msg.dtype : 'q4f16';
+            ai.status.textContent = `${ai.label} ready (${dtype} on WebGPU).`;
             const pending = ai.pending;
             ai.pending = null;
             if (pending) sendQuestion(pending.question, pending.out);
         } else if (msg.type === 'token') {
+            if (typeof msg.text !== 'string' || !ai.out) return;
+            armWatchdog(GEN_TIMEOUT_MS, 'Model response timed out.');
             ai.text += msg.text;
             ai.out.textContent = ai.text.trimStart();
             ai.out.scrollIntoView({ block: 'nearest' });
         } else if (msg.type === 'done') {
-            if (!ai.text.trim()) ai.out.textContent = '(no answer)';
-            ai.out.removeAttribute('aria-busy');
+            clearWatchdog();
+            if (ai.out) {
+                if (!ai.text.trim()) ai.out.textContent = '(no answer)';
+                ai.out.removeAttribute('aria-busy');
+            }
             ai.state = 'ready';
         } else if (msg.type === 'too_large') {
-            failModel(msg.reason);
+            failModel(typeof msg.reason === 'string' ? msg.reason : undefined);
         } else if (msg.type === 'unsupported') {
             failModel('This needs a browser with WebGPU, such as a recent Chrome, Edge, or Safari.');
         } else if (msg.type === 'error') {
@@ -373,10 +458,12 @@
         ai.out.setAttribute('aria-busy', 'true');
         ai.out.textContent = 'Thinking…';
         out.appendChild(ai.out);
-        ai.worker.postMessage({ type: 'ask', question });
+        armWatchdog(GEN_TIMEOUT_MS, 'Model response timed out.');
+        ai.worker.postMessage({ type: 'ask', question: question.slice(0, MAX_INPUT_LEN) });
     }
 
     function failModel(reason = "The model couldn't run in this browser.") {
+        clearWatchdog();
         clearLoadingBreadcrumb();
         const target = ai.state === 'busy' ? ai.out : ai.status;
         if (target) {
@@ -394,7 +481,7 @@
 
     function closeAutocomplete() {
         acMenu.classList.remove('open');
-        acMenu.innerHTML = '';
+        acMenu.replaceChildren();
         acIndex = -1;
     }
 
@@ -410,19 +497,26 @@
             return;
         }
         acIndex = 0;
-        acMenu.innerHTML = matches
-            .map(
-                ([cmd, info], idx) =>
-                    `<div class="ac-item${idx === 0 ? ' selected' : ''}" role="option" data-ac="${cmd}">` +
-                    `<span class="ac-cmd">${cmd}</span>` +
-                    `<span class="ac-desc">${info.desc}</span>` +
-                    `</div>`
-            )
-            .join('');
-        acMenu.classList.add('open');
-        acMenu.querySelectorAll('.ac-item').forEach((el) => {
-            el.addEventListener('click', () => execCommand(el.dataset.ac));
+        const nodes = matches.map(([cmd, info], idx) => {
+            const item = document.createElement('div');
+            item.className = `ac-item${idx === 0 ? ' selected' : ''}`;
+            item.setAttribute('role', 'option');
+            item.dataset.ac = cmd;
+
+            const cmdSpan = document.createElement('span');
+            cmdSpan.className = 'ac-cmd';
+            cmdSpan.textContent = cmd;
+
+            const descSpan = document.createElement('span');
+            descSpan.className = 'ac-desc';
+            descSpan.textContent = info.desc;
+
+            item.append(cmdSpan, descSpan);
+            item.addEventListener('click', () => execCommand(cmd));
+            return item;
         });
+        acMenu.replaceChildren(...nodes);
+        acMenu.classList.add('open');
     }
 
     function moveAcSelection(delta) {
@@ -433,13 +527,14 @@
     }
 
     function execCommand(raw) {
-        const val = raw.trim();
+        const val = String(raw || '').trim().slice(0, MAX_INPUT_LEN);
         if (!val) return;
         const key = val.toLowerCase();
         closeAutocomplete();
 
         if (history[history.length - 1] !== val) {
             history.push(val);
+            if (history.length > MAX_HISTORY) history.shift();
         }
         historyIndex = history.length;
 
@@ -467,10 +562,16 @@
         } else if (!key.startsWith('/')) {
             ask(val);
         } else {
-            appendTurn(
-                val,
-                `<p>Unknown command <strong>${escapeHtml(val)}</strong>. Try <strong>/help</strong> to see available slash commands.</p>`
-            );
+            const out = appendTurn(val);
+            const p = document.createElement('p');
+            p.append('Unknown command ');
+            const strong = document.createElement('strong');
+            strong.textContent = val;
+            p.append(strong, '. Try ');
+            const helpStrong = document.createElement('strong');
+            helpStrong.textContent = '/help';
+            p.append(helpStrong, ' to see available slash commands.');
+            out.appendChild(p);
         }
 
         input.value = '';
