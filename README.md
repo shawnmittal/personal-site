@@ -60,7 +60,8 @@ See [`finetune/README.md`](finetune/README.md) for full details.
 
 ```text
 .
-├── app.py                        # Minimal Flask entrypoint (/ and /index)
+├── app.py                        # Flask entrypoint (/, /api/stats, /api/event)
+├── metrics.py                    # First-party cookie-free SQLite visit & WebGPU metrics
 ├── requirements.txt              # Web runtime dependencies (Flask)
 ├── templates/
 │   └── index.html                # Terminal UI markup
@@ -74,6 +75,13 @@ See [`finetune/README.md`](finetune/README.md) for full details.
 └── .github/workflows/
     └── development_shawn-personal-website.yml
 ```
+
+## First-Party Visit & WebGPU Metrics
+
+[`metrics.py`](metrics.py) records cookie-free aggregate daily visits and WebGPU model events into SQLite (`/home/data/metrics.db` on Azure App Service Linux so data persists across deployments, or `instance/metrics.db` locally):
+
+- **Privacy & bot filtering:** Deduplicates daily visitors using a 256-bit HMAC salt rotated every UTC day (deleting prior-day hashes and salts automatically so raw IP addresses are never stored), filters crawler/health-check User-Agents (`AlwaysOn`, search/LLM bots, `curl`), and records zero prompt text.
+- **Viewing metrics:** Run `/stats` directly in the terminal UI (or `GET /api/stats`) to see daily/7-day/all-time unique visitors, desktop vs. mobile pageviews, `LFM2.5-350M` vs. `Gemma 3 1B` WebGPU loads, local AI question counts, and allowlisted entry sources (e.g., `reddit.com/r/lowendlocalai`, `github.com`, `linkedin.com`). Setting an optional `METRICS_TOKEN` environment variable unlocks raw unbucketed referrer domains via `Authorization: Bearer <token>`.
 
 ## Local Development
 

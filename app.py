@@ -1,4 +1,10 @@
-from flask import Flask, render_template
+import hmac
+import os
+import urllib.parse
+
+from flask import Flask, jsonify, render_template, request
+
+import metrics
 
 app = Flask(__name__)
 
@@ -14,6 +20,36 @@ CSP_POLICY = (
     "form-action 'none'; "
     "frame-ancestors 'none'"
 )
+
+
+def _db_path():
+    return metrics.resolve_db_path(app.instance_path)
+
+
+def _is_same_origin_post() -> bool:
+    sec_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if sec_site and sec_site != "same-origin":
+        return False
+    origin = (request.headers.get("Origin") or "").strip()
+    if origin:
+        try:
+            origin_host = (urllib.parse.urlsplit(origin).netloc or "").lower()
+        except ValueError:
+            return False
+        if origin_host != (request.host or "").lower():
+            return False
+    return True
+
+
+def _has_valid_metrics_token() -> bool:
+    expected = os.environ.get("METRICS_TOKEN", "").strip()
+    if not expected:
+        return False
+    auth = (request.headers.get("Authorization") or "").strip()
+    provided = auth[7:].strip() if auth.lower().startswith("bearer ") else (request.args.get("token") or "").strip()
+    if not provided:
+        return False
+    return hmac.compare_digest(provided, expected)
 
 
 @app.after_request
@@ -33,7 +69,44 @@ def set_security_headers(response):
 @app.route("/")
 @app.route("/index")
 def index():
+    try:
+        metrics.record_pageview(request.headers, request.remote_addr, request.host, _db_path())
+    except Exception as exc:
+        app.logger.warning("Metrics pageview write skipped: %s", exc)
     return render_template("index.html")
+
+
+@app.route("/api/event", methods=["POST"])
+def api_event():
+    if not _is_same_origin_post():
+        return ("", 403)
+    if (request.content_length or 0) > 256:
+        return ("", 400)
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("event"), str):
+        return ("", 400)
+    event_name = payload["event"].strip()
+    if event_name not in metrics.EVENT_COLUMNS:
+        return ("", 400)
+    try:
+        metrics.record_event(request.headers, request.remote_addr, event_name, _db_path())
+    except Exception as exc:
+        app.logger.warning("Metrics event write skipped: %s", exc)
+    resp = app.make_response(("", 204))
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/api/stats", methods=["GET"])
+def api_stats():
+    try:
+        data = metrics.get_stats_summary(_db_path(), include_private=_has_valid_metrics_token())
+    except Exception as exc:
+        app.logger.warning("Metrics read failed: %s", exc)
+        return (jsonify({"error": "metrics_unavailable"}), 503)
+    resp = jsonify(data)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 if __name__ == "__main__":
