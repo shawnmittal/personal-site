@@ -38,14 +38,17 @@ jobs:
           source "$RUNNER_TEMP/venv/bin/activate"
           pip install --require-hashes -r requirements.txt
 
-      - name: Verify app imports, serves index, and sets security headers
+      - name: Verify app imports, serves index, metrics, and security headers
         env:
           PYTHONDONTWRITEBYTECODE: '1'
+          METRICS_DB_PATH: ${{ runner.temp }}/ci_metrics.db
         run: |
           source "$RUNNER_TEMP/venv/bin/activate"
           python - <<'PY'
           import app
-          r = app.app.test_client().get('/')
+          c = app.app.test_client()
+          ua = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/135.0.0.0 Safari/537.36'}
+          r = c.get('/', headers={**ua, 'Referer': 'https://old.reddit.com/r/lowendlocalai/comments/abc123/'})
           assert r.status_code == 200, f'Unexpected status: {r.status_code}'
           for hdr in (
               'Content-Security-Policy',
@@ -56,6 +59,15 @@ jobs:
               'Permissions-Policy',
           ):
               assert hdr in r.headers, f'Missing security header: {hdr}'
+
+          assert c.post('/api/event', json={'event': 'model_fast'}, headers={**ua, 'Sec-Fetch-Site': 'same-origin'}).status_code == 204
+          assert c.post('/api/event', json={'event': 'model_fast'}, headers={**ua, 'Sec-Fetch-Site': 'cross-site'}).status_code == 403
+
+          stats = c.get('/api/stats').get_json()
+          assert stats['totals']['pageviews'] == 1, stats
+          assert stats['totals']['unique_visitors'] == 1, stats
+          assert stats['totals']['model_fast_loads'] == 1, stats
+          assert stats['top_sources_30d'][0]['source'] == 'reddit.com/r/lowendlocalai', stats
           PY
 
       - name: Upload allowlisted runtime artifact for deployment
@@ -65,6 +77,7 @@ jobs:
           name: python-app
           path: |
             app.py
+            metrics.py
             requirements.txt
             templates/
             static/

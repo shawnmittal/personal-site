@@ -410,6 +410,31 @@ html.light .ascii-logo-mobile {
     gap: 6px;
 }
 
+/* First-party /stats readout */
+.stats-block {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.stats-bars {
+    margin: 2px 0;
+    padding: 8px 11px;
+    background: var(--t-surface);
+    border: 1px solid var(--t-border);
+    border-radius: 6px;
+    color: var(--t-blue);
+    font-family: inherit;
+    font-size: 12px;
+    line-height: 1.45;
+    overflow-x: auto;
+}
+
+.stats-note {
+    font-size: 11.5px;
+    color: var(--t-faint);
+}
+
 /* Quick slash chips */
 .slash-chips {
     display: flex;

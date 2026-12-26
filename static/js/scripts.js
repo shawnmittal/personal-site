@@ -88,10 +88,17 @@
                 return null;
             },
         },
+        '/stats': {
+            desc: 'First-party cookie-free visit & WebGPU model metrics',
+            run: () => {
+                showStats('/stats');
+                return null;
+            },
+        },
         '/help': {
             desc: 'List available commands',
             run: () =>
-                '<p>Available commands: <strong>/ask</strong>, <strong>/model</strong>, <strong>/about</strong>, <strong>/projects</strong>, <strong>/experience</strong>, <strong>/education</strong>, <strong>/offline</strong>, <strong>/contact</strong>, <strong>/theme</strong>, <strong>/clear</strong>, <strong>/reset</strong>.</p>' +
+                '<p>Available commands: <strong>/ask</strong>, <strong>/model</strong>, <strong>/stats</strong>, <strong>/about</strong>, <strong>/projects</strong>, <strong>/experience</strong>, <strong>/education</strong>, <strong>/offline</strong>, <strong>/contact</strong>, <strong>/theme</strong>, <strong>/clear</strong>, <strong>/reset</strong>.</p>' +
                 '<p>Or just type a question to ask the in-browser WebGPU AI (<strong>Esc</strong> stops an answer).</p>' +
                 '<p>Tips: press <strong>/</strong> to focus the prompt, <strong>Tab</strong> to autocomplete, and <strong>↑/↓</strong> for history.</p>',
         },
@@ -223,6 +230,106 @@
     function updateStatusBadge(badgeText) {
         if (!statusBadge) return;
         statusBadge.textContent = badgeText ? `agy · ${badgeText}` : 'agy · shawn-mittal';
+    }
+
+    const reportedModelEvents = new Set();
+
+    function sendTelemetryEvent(eventName) {
+        if (eventName.startsWith('model_')) {
+            if (reportedModelEvents.has(eventName)) return;
+            reportedModelEvents.add(eventName);
+        }
+        fetch('/api/event', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ event: eventName }),
+            keepalive: true,
+        }).catch(() => {});
+    }
+
+    function formatCount(val) {
+        return Number(val || 0).toLocaleString();
+    }
+
+    async function showStats(cmdLabel) {
+        const out = appendTurn(cmdLabel);
+        const loading = document.createElement('p');
+        loading.className = 'ai-status';
+        loading.textContent = 'Fetching first-party metrics…';
+        out.appendChild(loading);
+
+        try {
+            const res = await fetch('/api/stats', { cache: 'no-store' });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = await res.json();
+            const totals = data.totals || {};
+            const today = data.today || {};
+            const days = Array.isArray(data.last_7_days) ? data.last_7_days : [];
+            const sources = Array.isArray(data.top_sources_30d) ? data.top_sources_30d : [];
+
+            const uniq7d = days.reduce((acc, d) => acc + (Number(d.unique_visitors) || 0), 0);
+            const totalViews = Number(totals.pageviews) || 0;
+            const desktopPct = totalViews > 0 ? Math.round(((Number(totals.desktop_views) || 0) / totalViews) * 100) : 0;
+            const mobilePct = totalViews > 0 ? 100 - desktopPct : 0;
+
+            const wrap = document.createElement('div');
+            wrap.className = 'stats-block';
+
+            const summaryP = document.createElement('p');
+            const uStrong = document.createElement('strong');
+            uStrong.textContent = `${formatCount(totals.unique_visitors)} unique visitors`;
+            summaryP.append(
+                uStrong,
+                ` (${formatCount(today.unique_visitors)} today · ${formatCount(uniq7d)} last 7d) · `,
+                `${formatCount(totalViews)} pageviews (${desktopPct}% desktop · ${mobilePct}% mobile · ${formatCount(totals.bot_hits_filtered)} bots filtered)`
+            );
+
+            const aiP = document.createElement('p');
+            const aiStrong = document.createElement('strong');
+            aiStrong.textContent = 'WebGPU in-browser LLM:';
+            aiP.append(
+                aiStrong,
+                ` ${formatCount(totals.model_fast_loads)} fast loads (LFM2.5-350M) · `,
+                `${formatCount(totals.model_accurate_loads)} accurate loads (Gemma 3 1B) · `,
+                `${formatCount(totals.ai_questions)} local questions answered`
+            );
+
+            const pre = document.createElement('pre');
+            pre.className = 'stats-bars';
+            const maxViews = Math.max(1, ...days.map((d) => Number(d.pageviews) || 0));
+            pre.textContent = days
+                .map((d) => {
+                    const pv = Number(d.pageviews) || 0;
+                    const uv = Number(d.unique_visitors) || 0;
+                    const filled = pv > 0 ? Math.max(1, Math.round((pv / maxViews) * 14)) : 0;
+                    const bar = `${'█'.repeat(filled)}${'░'.repeat(14 - filled)}`;
+                    const dayStr = String(d.day || '').slice(5);
+                    return `${dayStr}  ${bar}  ${String(uv).padStart(4, ' ')} uniq · ${String(pv).padStart(4, ' ')} views`;
+                })
+                .join('\n');
+
+            wrap.append(summaryP, aiP, pre);
+
+            if (sources.length > 0) {
+                const srcP = document.createElement('p');
+                const srcStrong = document.createElement('strong');
+                srcStrong.textContent = 'Top sources (30d): ';
+                srcP.append(
+                    srcStrong,
+                    sources.map((s) => `${String(s.source || '(direct)')} (${formatCount(s.hits)})`).join(' · ')
+                );
+                wrap.appendChild(srcP);
+            }
+
+            const noteP = document.createElement('p');
+            noteP.className = 'stats-note';
+            noteP.textContent = `Cookie-free first-party SQLite counts since ${String(data.since || 'today')} (daily rotating HMAC salt; no raw IPs or prompts stored).`;
+            wrap.appendChild(noteP);
+
+            out.replaceChildren(wrap);
+        } catch (_) {
+            loading.textContent = 'Metrics temporarily unavailable.';
+        }
     }
 
     function ask(question) {
@@ -425,6 +532,7 @@
             updateStatusBadge(typeof msg.badge === 'string' ? msg.badge : null);
             const dtype = typeof msg.dtype === 'string' ? msg.dtype : 'q4f16';
             ai.status.textContent = `${ai.label} ready (${dtype} on WebGPU).`;
+            sendTelemetryEvent(ai.tier === 'accurate' ? 'model_accurate' : 'model_fast');
             const pending = ai.pending;
             ai.pending = null;
             if (pending) sendQuestion(pending.question, pending.out);
@@ -459,6 +567,7 @@
         ai.out.textContent = 'Thinking…';
         out.appendChild(ai.out);
         armWatchdog(GEN_TIMEOUT_MS, 'Model response timed out.');
+        sendTelemetryEvent('ai_ask');
         ai.worker.postMessage({ type: 'ask', question: question.slice(0, MAX_INPUT_LEN) });
     }
 
@@ -545,6 +654,8 @@
             switchModel(key.slice(7).trim(), val);
         } else if (key === 'help') {
             appendTurn(val, commands['/help'].run());
+        } else if (key === 'stats') {
+            commands['/stats'].run();
         } else if (key === 'clear') {
             commands['/clear'].run();
         } else if (key === 'whoami') {
