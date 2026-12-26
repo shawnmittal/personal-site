@@ -23,6 +23,29 @@ Key worker details in [`static/js/llm-worker.js`](static/js/llm-worker.js):
 - **Hardware-aware precision:** Selects `q4f16` when the WebGPU adapter supports `shader-f16`, falling back to `q4` otherwise.
 - **Topic-recency grounding & closed-world guardrails:** Reorders matching biography fact cards closest to the active query to reduce small-model attention drop, and short-circuits unlisted private/confidential probes and prompt-injection patterns to `/contact`.
 
+### WebGPU Model Benchmarks
+
+All candidate models were benchmarked locally in headless Chromium (`@huggingface/transformers` v4.3.2, Vulkan WebGPU) on a 2017 dual-core Intel i7-7567U laptop using its integrated Intel Iris Plus Graphics 650 (no discrete GPU) against a 20-question closed-context suite (14 biography and refusal-trap questions, plus 6 unseen generalization questions). On Apple Silicon or discrete desktop GPUs, generation latencies typically run 3 to 5x faster than this integrated-GPU baseline.
+
+| Model | Quant | Download | Cached Init | Avg Gen | Strict Score | Notes on Iris Plus 650 |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| `Gemma-3-1B-IT-GQA` *(live `/model accurate`)* | `q4f16` | 763 MB | 10.23s | 12.38s | **95% (19/20)** | 100% semantic (paraphrased "backpacking" as "hiking") |
+| `LFM2.5-350M` *(live `/model fast`, + recency/guards)* | `q4f16` | 255 MB | 3.52s | 2.76s | **80% (16/20)** | 6/6 on unseen generalization questions |
+| `SmolLM2-360M-Instruct` | `q4f16` | 273 MB | 5.56s | 6.40s | 54% (14-Q) | 80% abstention, but refused valid facts (39% recall) |
+| `Granite-4.0-350M` | `q4f16` | 350 MB | 6.67s | 5.49s | 50% (14-Q) | 67% facts, 20% abstention |
+| `LFM2.5-350M` *(prompt only)* | `q4f16` | 255 MB | 4.45s | 3.47s | 50% (14-Q) | 78% facts, 0% abstention |
+| `Qwen2.5-0.5B-Instruct` | `q4f16` | 483 MB | 9.05s | 15.03s | 45% (9/20) | FP16 activation overflow on WebGPU; token repetition loops |
+| `LFM2-700M` | `q4f16` | 496 MB | 7.31s | 7.93s | 39% (14-Q) | Slower and lower factual recall than 350M |
+| `LFM2.5-350M` *(initial baseline)* | `q4` | 294 MB | 4.48s | 3.42s | 36% (14-Q) | Guessed "burgers" when asked for unlisted favorite food |
+| `Qwen3-0.6B` | `q4f16` | 570 MB | 12.96s | N/A | Crashed | `OrtRun` WebGPU `BufferManager::Download` buffer loss |
+| `Gemma-3-270M-IT` | `q4` | ~200 MB | N/A | N/A | Failed | Ignored the system prompt |
+
+Hardware and grounding takeaways from the benchmark runs:
+
+- **`q4` vs. `q4f16` precision limits:** Switching `LFM2.5-350M` from `q4` (FP32 activations) to `q4f16` (FP16 activations when `shader-f16` is available) cut 39 MB off the download and reduced generation latency by ~19%, while exposing WebGPU FP16 activation overflow in `Qwen2.5-0.5B` and mid-generation buffer loss in `Qwen3-0.6B` on the Intel iGPU.
+- **Mobile tab memory ceiling:** Unpacking `Gemma 3 1B` (763 MB) across `fetch`, `arrayBuffer()`, Cache Storage, and ONNX WebGPU session startup pushes transient memory to roughly 1.8 to 2.2 GB, exceeding iOS Safari's ~1.4 GB per-tab Jetsam limit right as download hits 100%. `LFM2.5-350M` (255 MB) peaks under ~700 MB RAM and runs on both mobile and desktop, while `/model accurate` is restricted to desktop browsers (`maxBufferSize >= 512 MB` and `deviceMemory >= 6` GB).
+- **Attention recency (`36%` to `80%` on 350M):** Splitting the biography into small topic-tagged cards and sorting whichever card matches the query to the bottom of `SYSTEM_PROMPT` (immediately above the user turn) stopped the 350M model from dropping middle career stops, and lightweight closed-world regex checks handle obvious out-of-scope or prompt-injection probes.
+
 ## Fine-Tuning & WebGPU ONNX Export (`finetune/`)
 
 [`finetune/`](finetune/README.md) contains a self-contained dataset generator, LoRA SFT + DPO training script, automated evaluator, and 4-bit `q4f16` ONNX exporter targeting `@huggingface/transformers`:
