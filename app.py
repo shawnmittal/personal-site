@@ -52,9 +52,24 @@ def _has_valid_metrics_token() -> bool:
     return hmac.compare_digest(provided, expected)
 
 
+def _media_origins(*urls: str) -> list[str]:
+    origins = []
+    for raw in urls:
+        u = (raw or "").strip()
+        if not u:
+            continue
+        parsed = urllib.parse.urlsplit(u)
+        if parsed.scheme == "https" and parsed.netloc:
+            origin = f"https://{parsed.netloc}"
+            if origin not in origins:
+                origins.append(origin)
+    return origins
+
+
 @app.after_request
 def set_security_headers(response):
-    response.headers["Content-Security-Policy"] = CSP_POLICY
+    if "Content-Security-Policy" not in response.headers:
+        response.headers["Content-Security-Policy"] = CSP_POLICY
     response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
@@ -106,6 +121,31 @@ def api_stats():
         return (jsonify({"error": "metrics_unavailable"}), 503)
     resp = jsonify(data)
     resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/demos/<slug>", methods=["GET"])
+def tripwire_demo(slug):
+    expected = os.environ.get("TRIPWIRE_DEMO_SLUG", "").strip()
+    hype_url = os.environ.get("TRIPWIRE_HYPE_URL", "").strip()
+    demo_url = os.environ.get("TRIPWIRE_DEMO_URL", "").strip()
+    if not expected or not (hype_url or demo_url) or not hmac.compare_digest(slug, expected):
+        return ("Not Found", 404)
+    resp = app.make_response(render_template("tripwire_demo.html", hype_url=hype_url, demo_url=demo_url))
+    origins = _media_origins(hype_url, demo_url)
+    media_src = " ".join(["'self'", *origins])
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'none'; "
+        "style-src 'self'; "
+        "font-src 'self'; "
+        "img-src 'self'; "
+        f"media-src {media_src}; "
+        "base-uri 'none'; "
+        "form-action 'none'; "
+        "frame-ancestors 'none'"
+    )
+    resp.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+    resp.headers["Cache-Control"] = "private, no-store"
     return resp
 
 
