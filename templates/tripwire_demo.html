@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow, noarchive" />
+    <meta name="theme-color" content="#0e1015" />
+    <title>Tripwire — Demo Videos</title>
+    <link rel="icon" type="image/x-icon" href="{{ url_for('static', filename='img/favicon.ico') }}" />
+    <link href="{{ url_for('static', filename='css/styles.css') }}" rel="stylesheet" />
+</head>
+<body>
+    <main class="page-shell">
+        <div class="tui-window">
+            <header class="tui-titlebar">
+                <div class="tb-left">
+                    <span class="dot r" aria-hidden="true"></span>
+                    <span class="dot y" aria-hidden="true"></span>
+                    <span class="dot g" aria-hidden="true"></span>
+                    <span class="tb-title">tripwire &mdash; unlisted demo</span>
+                </div>
+                <div class="tb-right">
+                    <a class="tb-btn demo-back" href="/">~/home</a>
+                </div>
+            </header>
+
+            <div class="tui-body">
+                <div class="transcript">
+                    <section class="turn">
+                        <div class="turn-cmd">
+                            <span class="prompt-glyph" aria-hidden="true">›</span>
+                            <span class="cmd-text">/tripwire</span>
+                            <span class="cmd-pill">unlisted preview</span>
+                        </div>
+                        <div class="turn-out">
+                            <p>
+                                <strong>Tripwire</strong> fuses open-source maritime, hazard, advisory, and local-LLM newswire feeds into country- and combatant-command-keyed alerts with spatial proximity to watched sites and chokepoints.
+                            </p>
+                        </div>
+                    </section>
+
+                    {% if hype_url %}
+                    <section class="turn" id="hype">
+                        <div class="turn-cmd">
+                            <span class="prompt-glyph" aria-hidden="true">›</span>
+                            <span class="cmd-text">/play overview</span>
+                            <span class="cmd-pill">0:52 · narrated</span>
+                        </div>
+                        <div class="turn-out">
+                            <div class="tool-line">
+                                <span class="tool-dot" aria-hidden="true">✓</span>
+                                <span class="tool-name">tripwire-hype.mp4</span>
+                                <span>short overview of multi-feed fusion &amp; alerting</span>
+                            </div>
+                            <video class="demo-video" controls playsinline preload="metadata">
+                                <source src="{{ hype_url }}" type="video/mp4" />
+                                Your browser does not support HTML5 video playback.
+                            </video>
+                        </div>
+                    </section>
+                    {% endif %}
+
+                    {% if demo_url %}
+                    <section class="turn" id="walkthrough">
+                        <div class="turn-cmd">
+                            <span class="prompt-glyph" aria-hidden="true">›</span>
+                            <span class="cmd-text">/play walkthrough</span>
+                            <span class="cmd-pill">full demo</span>
+                        </div>
+                        <div class="turn-out">
+                            <div class="tool-line">
+                                <span class="tool-dot" aria-hidden="true">✓</span>
+                                <span class="tool-name">tripwire-demo.mp4</span>
+                                <span>end-to-end dashboard walkthrough (alerts, chokepoints, replay, briefs)</span>
+                            </div>
+                            <video class="demo-video" controls playsinline preload="metadata">
+                                <source src="{{ demo_url }}" type="video/mp4" />
+                                Your browser does not support HTML5 video playback.
+                            </video>
+                        </div>
+                    </section>
+                    {% endif %}
+
+                    <section class="turn">
+                        <div class="turn-out demo-note">
+                            Open-source baseline only &mdash; every figure shown comes from public, unclassified feeds. Unlisted preview link; please do not post publicly.
+                        </div>
+                    </section>
+                </div>
+            </div>
+        </div>
+    </main>
+</body>
+</html>

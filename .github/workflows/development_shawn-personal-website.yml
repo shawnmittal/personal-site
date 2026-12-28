@@ -68,6 +68,17 @@ jobs:
           assert stats['totals']['unique_visitors'] == 1, stats
           assert stats['totals']['model_fast_loads'] == 1, stats
           assert stats['top_sources_30d'][0]['source'] == 'reddit.com/r/lowendlocalai', stats
+
+          assert c.get('/demos/unknown').status_code == 404
+          import os
+          os.environ['TRIPWIRE_DEMO_SLUG'] = 'ci-test-slug'
+          os.environ['TRIPWIRE_HYPE_URL'] = 'https://example.blob.core.windows.net/demos/hype.mp4?sig=test'
+          os.environ['TRIPWIRE_DEMO_URL'] = 'https://example.blob.core.windows.net/demos/demo.mp4?sig=test'
+          dr = c.get('/demos/ci-test-slug')
+          assert dr.status_code == 200, dr.status_code
+          assert 'noindex' in dr.headers.get('X-Robots-Tag', '')
+          assert 'media-src \'self\' https://example.blob.core.windows.net' in dr.headers['Content-Security-Policy']
+          assert c.get('/demos/wrong-slug').status_code == 404
           PY
 
       - name: Upload allowlisted runtime artifact for deployment
